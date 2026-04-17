@@ -1,0 +1,54 @@
+{
+  "entities": {
+    "Vendor": {
+      "title": "Vendor",
+      "description": "Information about a service provider/vendor.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "lastInteraction": { "type": "string", "format": "date-time" },
+        "totalCalls": { "type": "number" },
+        "averageAttitude": { "type": "string" },
+        "notes": { "type": "string" },
+        "pastQuotes": { 
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "service": { "type": "string" },
+              "price": { "type": "number" },
+              "date": { "type": "string", "format": "date-time" }
+            }
+          }
+        }
+      },
+      "required": ["phone"]
+    },
+    "CallRecord": {
+      "title": "Call Record",
+      "description": "A record of a specific call.",
+      "type": "object",
+      "properties": {
+        "vendorPhone": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "summary": { "type": "string" },
+        "status": { "type": "string", "enum": ["Approved", "Failed", "Call Back Later"] },
+        "finalPrice": { "type": "number" },
+        "userFeedback": { "type": "string" },
+        "strategyRefinement": { "type": "string" }
+      },
+      "required": ["vendorPhone", "timestamp"]
+    }
+  },
+  "firestore": {
+    "/vendors/{phone}": {
+      "schema": "Vendor",
+      "description": "Collection of vendors indexed by phone number."
+    },
+    "/calls/{callId}": {
+      "schema": "CallRecord",
+      "description": "History of all calls made."
+    }
+  }
+}

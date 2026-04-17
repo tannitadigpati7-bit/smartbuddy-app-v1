@@ -1,0 +1,80 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: vendors
+    // Document ID: phone number
+    // Fields:
+    //   - name: string (optional)
+    //   - phone: string (required)
+    //   - lastInteraction: timestamp (required)
+    //   - totalCalls: number (required)
+    //   - averageAttitude: string (optional)
+    //   - notes: string (optional)
+    //   - pastQuotes: array of maps (optional)
+    //
+    // Collection: calls
+    // Document ID: auto-generated
+    // Fields:
+    //   - vendorPhone: string (required)
+    //   - timestamp: timestamp (required)
+    //   - summary: string (required)
+    //   - status: string (required)
+    //   - finalPrice: number (optional)
+    //   - userFeedback: string (optional)
+    //   - strategyRefinement: string (optional)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && 
+        (request.auth.token.email == "tannitadigpati791@gmail.com" && request.auth.token.email_verified == true);
+    }
+
+    function isValidVendor(data) {
+      return data.phone is string && data.phone.size() >= 10 && data.phone.size() <= 15 &&
+             (!('name' in data) || (data.name is string && data.name.size() <= 100)) &&
+             data.totalCalls is number &&
+             data.lastInteraction is timestamp;
+    }
+
+    function isValidCall(data) {
+      return data.vendorPhone is string && data.vendorPhone.size() >= 10 &&
+             data.timestamp is timestamp &&
+             data.summary is string && data.summary.size() <= 5000 &&
+             data.status in ['Approved', 'Failed', 'Call Back Later'];
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /vendors/{phone} {
+      allow read: if isAuthenticated();
+      allow create, update: if isAuthenticated() && isValidVendor(request.resource.data);
+      allow delete: if isAdmin();
+    }
+
+    match /calls/{callId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidCall(request.resource.data);
+      allow update: if isAuthenticated() && (isAdmin() || (isValidCall(request.resource.data) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['userFeedback', 'strategyRefinement'])));
+      allow delete: if isAdmin();
+    }
+
+    match /{path=**} {
+      allow read, write: if false;
+    }
+  }
+}
