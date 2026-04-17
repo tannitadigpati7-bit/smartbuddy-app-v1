@@ -1,0 +1,6 @@
+{
+  "name": "SameerSays V3.0",
+  "description": "Professional AI Logistics Proxy for negotiating with vendors on your behalf.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["AI Voice Negotiation", "Multilingual Support", "Real-time Status Tracking"]
+}
