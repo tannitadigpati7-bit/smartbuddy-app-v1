@@ -31,7 +31,8 @@ import {
   Zap,
   Terminal,
   CheckCircle2,
-  X
+  X,
+  ShieldAlert
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -42,10 +43,8 @@ import { Label } from '@/components/ui/label';
 import { Separator } from '@/components/ui/separator';
 import { Checkbox } from '@/components/ui/checkbox';
 import { UserConstraints, Message, NegotiationStatus } from './types';
-import { SAMEER_VOICE } from './constants';
-import { chatWithAgent, getVendorMemory, saveCallToMemory, ai } from './services/geminiService';
+import { chatWithAgent, getVendorMemory, saveCallToMemory, ai } from './services/openaiService';
 import { audioService } from './services/audioService';
-import { Modality } from "@google/genai";
 
 const LANGUAGES = [
   { id: 'english', name: 'English' },
@@ -125,16 +124,19 @@ export default function App() {
     preferredLanguages: ['english', 'hindi', 'bengali'],
     preferredAccent: 'standard',
     serviceBasis: 'Hourly',
-    durationValue: ''
+    durationValue: '',
+    preferredDate: '',
+    preferredTime: ''
   });
   const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
   const [debugLogs, setDebugLogs] = useState<string[]>([]);
+  const isStudioConnectedRef = useRef(false);
 
   const addDebugLog = (msg: string) => {
     setDebugLogs(prev => [...prev.slice(-4), msg]);
-    console.log(msg);
+    console.log(`[DEBUG] ${msg}`);
   };
   const [brain, setBrain] = useState<NegotiationStatus | null>(null);
   const [isVoiceEnabled, setIsVoiceEnabled] = useState(true);
@@ -161,6 +163,13 @@ export default function App() {
     lastRawResponse: ''
   });
   const [isStudioConnected, setIsStudioConnected] = useState(false);
+  const [insecureContext, setInsecureContext] = useState(false);
+
+  useEffect(() => {
+    if (window.location.hostname !== 'localhost' && window.location.protocol !== 'https:') {
+      setInsecureContext(true);
+    }
+  }, []);
 
   const isFormValid =
     constraints.userName.trim() !== '' &&
@@ -170,6 +179,8 @@ export default function App() {
     constraints.address?.trim() !== '' &&
     constraints.problemDetails?.trim() !== '' &&
     constraints.durationValue?.trim() !== '' &&
+    constraints.preferredDate?.trim() !== '' &&
+    constraints.preferredTime?.trim() !== '' &&
     (constraints.preferredLanguages?.length || 0) > 0;
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -177,7 +188,7 @@ export default function App() {
   const audioContextRef = useRef<AudioContext | null>(null);
   const liveSessionRef = useRef<any>(null);
   const audioInputContextRef = useRef<AudioContext | null>(null);
-  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const lastUpdateRef = useRef<number>(0);
@@ -192,6 +203,8 @@ export default function App() {
   const messagesRef = useRef<Message[]>([]);
   const isProcessingRef = useRef<boolean>(false);
   const isSpeakingRef = useRef<boolean>(false);
+  const audioQueueRef = useRef<string[]>([]);
+  const isPlayingQueueRef = useRef<boolean>(false);
 
   // Sync ref with state
   useEffect(() => {
@@ -220,6 +233,9 @@ export default function App() {
       const height = canvas.height;
       
       ctx.clearRect(0, 0, width, height);
+
+      // Only draw if we have analysers
+      if (!inputAnalyserRef.current && !outputAnalyserRef.current) return;
 
       if (inputAnalyserRef.current) inputAnalyserRef.current.getByteFrequencyData(inputData);
       else inputData.fill(0);
@@ -266,7 +282,7 @@ export default function App() {
   // MANUAL API KEY OVERRIDE
   useEffect(() => {
     const checkApiKey = () => {
-      const status = (window as any).__GEMINI_KEY_STATUS__;
+      const status = (window as any).__OPENAI_KEY_STATUS__;
       if (status && !status.found) {
         console.warn("⚠️ NO API KEY FOUND: Ensure you RESTART the terminal after editing .env.local");
       }
@@ -299,7 +315,6 @@ export default function App() {
 
 
   const startLiveSession = async (attempt = 0) => {
-    console.log(`Starting live session (attempt ${attempt})...`);
     stopLiveSession();
     stopAllAudio();
     lastUserAudioTimeRef.current = Date.now();
@@ -310,21 +325,31 @@ export default function App() {
       }
 
       if (audioContextRef.current.state === 'suspended') {
-        audioContextRef.current.resume().catch(console.error);
+        await audioContextRef.current.resume();
       }
 
-      // Pre-create the output analyser node so playPcmAudio can use it immediately
+      const handshakeTimeout = setTimeout(() => {
+         if (callStatus === 'calling' || callStatus === 'connected' && !isStudioConnectedRef.current) {
+            addDebugLog("Handshake timed out");
+            setErrorBanner("CONNECTION TIMED OUT: Please ensure your Mic is allowed and your API Key is valid.");
+            setCallStatus('idle');
+            audioService.stopRinging();
+         }
+      }, 30000);
+
       if (!outputAnalyserRef.current && audioContextRef.current) {
         const outAnalyser = audioContextRef.current.createAnalyser();
         outAnalyser.fftSize = 128;
         outAnalyser.connect(audioContextRef.current.destination);
         outputAnalyserRef.current = outAnalyser;
-        console.log("🔈 Output AnalyserNode created and connected to speakers");
       }
 
       const sessionPromise = ai.live.connect({
-        model: "models/gemini-2.0-flash-exp",
+        model: "gpt-4o-realtime-preview",
         config: {
+          generationConfig: {
+              // responseModalities moved out to top level in newer SDKs
+          },
           responseModalities: ["AUDIO"] as any,
           speechConfig: {
             voiceConfig: {
@@ -338,24 +363,22 @@ export default function App() {
           },
           realtimeInputConfig: {
             automaticActivityDetection: {
-              disabled: false,
+              disabled: false
             }
           } as any,
         } as any,
         callbacks: {
           onopen: () => {
-            addDebugLog("Live session opened");
             console.log("✅ Live session opened successfully");
+            isStudioConnectedRef.current = true;
+            setIsStudioConnected(true);
 
             sessionPromise.then(session => {
-              // Set session ref FIRST, then start mic — eliminates the race condition
               liveSessionRef.current = session;
-              setIsStudioConnected(true);
-              console.log("🎤 Starting microphone after session is confirmed...");
+              console.log("🎤 Starting microphone...");
               startMicrophone();
             });
 
-            // Start silence detection
             silenceNudgeTimerRef.current = setInterval(() => {
               const session = liveSessionRef.current;
               if (callStatus === 'connected' && session && Date.now() - lastUserAudioTimeRef.current > 4000) {
@@ -368,108 +391,125 @@ export default function App() {
                 ];
                 const nudge = nudges[Math.floor(Math.random() * nudges.length)];
                 console.log("Silence detected, sending nudge:", nudge);
-                session.sendRealtimeInput({ text: nudge });
+                session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: nudge }] }] });
                 lastUserAudioTimeRef.current = Date.now();
               }
             }, 1000);
 
-            // Send the initial trigger — tell Sameer to START the call (model generates audio)
-            setTimeout(() => {
-              const session = liveSessionRef.current;
-              if (!session) return;
 
-              const triggerPrompt = `[CALL STARTED] You are now connected to the vendor. Begin the call immediately with your professional greeting. Remember: you are Sameer Basu, calling on behalf of ${constraints.userName} for ${constraints.serviceType} at ${constraints.location}. Be natural, husky, human. Start speaking NOW.`;
-
-              session.sendRealtimeInput({ text: triggerPrompt });
-              addDebugLog("Greeting trigger sent to model");
-            }, 800);
           },
           onmessage: async (message: any) => {
             try {
+              // 1. Connection Setup
+              if (message.setupComplete) {
+                console.log("💎 OpenAI Realtime Session Setup Complete");
+                addDebugLog("Live session ready");
+                
+                // FINAL HANDOVER: Move to connected only when server is truly ready
+                setCallStatus('connected');
+                audioService.stopRinging();
+                audioService.playConnectSound();
+
+                // Clear the calling timeout
+                if (typeof handshakeTimeout !== 'undefined') clearTimeout(handshakeTimeout);
+
+                // Force context resume one last time for safety
+                if (audioContextRef.current?.state === 'suspended') {
+                  audioContextRef.current.resume();
+                }
+
+                // Send the initial trigger immediately after setup is complete
+                const session = liveSessionRef.current;
+                if (session) {
+                  const triggerPrompt = `[CALL STARTED] You are now connected to the vendor. Begin the call immediately with your professional greeting. Remember: you are Sameer Basu, calling on behalf of ${constraints.userName} for ${constraints.serviceType} at ${constraints.location}. Be natural, husky, human. Start speaking NOW.`;
+                  session.sendClientContent({ turns: [{ role: 'user', parts: [{ text: triggerPrompt }] }] });
+                  addDebugLog("Greeting trigger sent");
+                  console.log("🚀 Initial trigger sent on setupComplete");
+                }
+                return;
+              }
+
+              // 2. Interruption handling
               if (message.serverContent?.interrupted) {
+                console.log("⚠️ Sameer was interrupted");
                 stopAllAudio();
                 return;
               }
 
-              // Speech transcription
+              // 3. User Transcriptions (Sameer heard you)
               const userTranscript = message.serverContent?.inputTranscription?.text ||
                 message.serverContent?.userTurn?.parts?.find((p: any) => p.text)?.text;
+              
               if (userTranscript) {
+                console.log("🎤 Sameer heard you:", userTranscript);
                 lastUserAudioTimeRef.current = Date.now();
                 setMessages(prev => [...prev, { role: 'user', content: userTranscript, timestamp: Date.now() }]);
               }
 
-              // Model audio
-              const audioPart = message.serverContent?.modelTurn?.parts?.find(
-                (p: any) => p.inlineData?.data
-              );
-              if (audioPart?.inlineData?.data && !isMuted) {
-                playPcmAudio(audioPart.inlineData.data);
+              // 4. Model Turn Handling (Audio & Text)
+              if (message.serverContent?.modelTurn?.parts) {
+                for (const part of message.serverContent.modelTurn.parts) {
+                   if (part.inlineData?.data) {
+                      // Push to queue for serialized playback
+                      audioQueueRef.current.push(part.inlineData.data);
+                   }
+                   if (part.text) {
+                      const text = part.text;
+                      console.log("🤖 Sameer says:", text);
+                      setMessages(prev => {
+                        const exists = prev.some(m => m.content === text && m.role === 'assistant');
+                        if (exists) return prev;
+                        return [...prev, { role: 'assistant', content: text, timestamp: Date.now() }];
+                      });
+
+                      // Extraction logic
+                      setBrain(prev => {
+                        const updated = { ...prev || {} } as NegotiationStatus;
+                        const nameMatch = text.match(/(?:naam|name is|I am|main)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/i);
+                        if (nameMatch) updated.vendor_name = nameMatch[1];
+                        const phoneMatch = text.match(/(?:0|91)?[6-9]\d{9}/);
+                        if (phoneMatch) updated.vendor_phone = phoneMatch[0];
+                        const priceMatch = text.match(/(?:₹|INR)\s?([\d,]+)|([\d,]+)\s*(?:rupees|rs|rupaye)/i);
+                        if (priceMatch) updated.final_price = parseFloat((priceMatch[1] || priceMatch[2]).replace(',', ''));
+                        return updated;
+                      });
+                   }
+                }
               }
 
-              // Text and Extraction
-              const textParts = message.serverContent?.modelTurn?.parts?.filter((p: any) => p.text).map((p: any) => p.text);
-              if (textParts?.length > 0) {
-                const text = textParts.join(' ');
-                setMessages(prev => [...prev, { role: 'assistant', content: text, timestamp: Date.now() }]);
-
-                // Real-time extraction with better patterns
-                setBrain(prev => {
-                  const updated = { ...prev };
-
-                  // Name (captures "Sameer Basu" or "I am X")
-                  const nameMatch = text.match(/(?:naam|name is|I am|main)\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/i);
-                  if (nameMatch) updated.vendor_name = nameMatch[1];
-
-                  // Mobile (Indian mobile numbers)
-                  const phoneMatch = text.match(/(?:0|91)?[6-9]\d{9}/);
-                  if (phoneMatch) updated.vendor_phone = phoneMatch[0];
-
-                  // Rate / Price (₹ 500 or 500 rupees)
-                  const priceMatch = text.match(/(?:₹|INR)\s?([\d,]+)|([\d,]+)\s*(?:rupees|rs|rupaye)/i);
-                  if (priceMatch) updated.final_price = parseFloat((priceMatch[1] || priceMatch[2]).replace(',', ''));
-
-                  // Discount
-                  const discMatch = text.match(/(?:discount|kam|chhod)\s*(?:of\s*)?₹?\s?([\d,]+)/i);
-                  if (discMatch) updated.discount = parseFloat(discMatch[1].replace(',', ''));
-
-                  // Appointment
-                  const dateMatch = text.match(/(kal|aaj|parso|monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i);
-                  if (dateMatch) updated.appointment_date = dateMatch[1];
-
-                  const timeMatch = text.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm|baje))/i);
-                  if (timeMatch) updated.appointment_time = timeMatch[1];
-
-                  // Duration
-                  const durMatch = text.match(/(\d+)\s*(?:ghante|hours?|hrs?)/i);
-                  if (durMatch) updated.duration = durMatch[0];
-
-                  return updated;
-                });
-
-                // Removed fallback speak()
+              if (message.serverContent?.turnComplete) {
+                console.log("✅ Sameer finished his turn. Listening...");
               }
-            } catch (err) { }
+            } catch (err) {
+              console.error("⚠️ Message process error:", err);
+            }
           },
           onclose: (event: any) => {
             console.log("Live session closed", event);
+            const reason = event.reason || "Unknown reason (likely quota or key restriction)";
+            const code = event.code || "No code";
+            
+            addDebugLog(`Connection Closed [${code}]: ${reason}`);
+            
+            if (callStatus === 'calling' || callStatus === 'connected') {
+              setErrorBanner(`SERVER CLOSED CONNECTION (Code ${code}): ${reason}. Ensure you are on localhost.`);
+              setCallStatus('idle');
+            }
+            
             stopLiveSession();
             setIsStudioConnected(false);
-
-            // Retry connection if dropped (with backoff logic)
-            setTimeout(() => {
-              if (callStatus === 'connected') {
-                 startLiveSession(attempt + 1);
-              }
-            }, 2000);
           },
           onerror: (error: any) => {
             console.error("Live session error:", error);
-            setTimeout(() => {
-               if (callStatus === 'connected') {
-                  startLiveSession(attempt + 1);
-               }
-            }, 2000);
+            addDebugLog(`Transport Error: ${error.message || "WebSocket failed"}`);
+            
+            if (callStatus === 'calling' || callStatus === 'connected') {
+              setErrorBanner("TRANSPORT ERROR: Check your internet and API Key permissions.");
+              setCallStatus('idle');
+            }
+            
+            stopLiveSession();
+            setIsStudioConnected(false);
           }
         }
       });
@@ -548,13 +588,23 @@ export default function App() {
   };
 
   const startMicrophone = async () => {
+    console.log("🎤 startMicrophone: Initiating high-fidelity audio stream...");
     addDebugLog("Starting microphone...");
+    
     try {
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error("SECURE_CONTEXT_REQUIRED: Microphone requires 'localhost' or 'HTTPS'.");
+      // 1. Context check & recovery
+      if (!audioInputContextRef.current || audioInputContextRef.current.state === 'closed') {
+        console.log("🔄 Re-initializing closed audioInputContext...");
+        audioInputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
       }
-      setMicPermissionError(false);
 
+      // 2. HARD SYNC: Wait for resume to finish before any worklet/node logic
+      if (audioInputContextRef.current.state === 'suspended') {
+        console.log("⏳ Resuming audioInputContext...");
+        await audioInputContextRef.current.resume();
+      }
+
+      // 3. User Permission
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
@@ -562,69 +612,79 @@ export default function App() {
           autoGainControl: true,
         }
       });
-
       mediaStreamRef.current = stream;
-      setIsListening(true);
+      console.log("✅ Microphone stream acquired");
 
-      if (!audioInputContextRef.current) {
-        audioInputContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
+      // 4. Load Worklet
+      try {
+        await audioInputContextRef.current.audioWorklet.addModule('/mic-worklet-processor.js');
+      } catch (err) {
+        console.error("❌ Failed to load AudioWorklet:", err);
+        return;
       }
 
-      if (audioInputContextRef.current.state === 'suspended') {
-        await audioInputContextRef.current.resume();
-      }
-
+      // 5. Construct Nodes
       const source = audioInputContextRef.current.createMediaStreamSource(stream);
+      const workletNode = new AudioWorkletNode(audioInputContextRef.current, 'mic-worklet-processor');
       
-      // Hook up the Analyser for Canvas
       const analyser = audioInputContextRef.current.createAnalyser();
-      analyser.fftSize = 128;
+      analyser.fftSize = 64;
       inputAnalyserRef.current = analyser;
-      
-      const processor = audioInputContextRef.current.createScriptProcessor(4096, 1, 1);
 
-      processor.onaudioprocess = (e) => {
+      workletNode.port.onmessage = (e) => {
         if (!liveSessionRef.current || isMuted) return;
 
-        const inputData = e.inputBuffer.getChannelData(0);
+        const { type, buffer, volume } = e.data;
+        if (type === 'pcm') {
+          // Send to visualizer
+          setMicLevel(volume * 1000);
+          if (volume > 0.005) {
+             lastUserAudioTimeRef.current = Date.now();
+          }
 
-        // Volume level for UI (legacy fallback, canvas does it actively now)
-        let sum = 0;
-        for (let i = 0; i < inputData.length; i++) sum += inputData[i] * inputData[i];
-        setMicLevel(Math.sqrt(sum / inputData.length) * 1000);
+          try {
+            // High-speed PCM-16 to Base64 mapping
+            const uint8Array = new Uint8Array(buffer);
+            const binaryString = String.fromCharCode.apply(null, uint8Array as any);
+            const base64Data = btoa(binaryString);
 
-        const pcm16 = new Int16Array(inputData.length);
-        for (let i = 0; i < inputData.length; i++) {
-          pcm16[i] = Math.max(-1, Math.min(1, inputData[i])) * 0x7FFF;
+            if (liveSessionRef.current && liveSessionRef.current.sendRealtimeInput) {
+              liveSessionRef.current.sendRealtimeInput([{
+                mimeType: 'audio/pcm;rate=16000',
+                data: base64Data
+              }]);
+            }
+          } catch (err) {
+            console.error("Transmission error:", err);
+          }
         }
-
-        const base64Data = btoa(String.fromCharCode(...new Uint8Array(pcm16.buffer)));
-        liveSessionRef.current.sendRealtimeInput({
-          mediaChunks: [{
-            mimeType: 'audio/pcm;rate=16000',
-            data: base64Data
-          }]
-        });
       };
 
-      source.connect(analyser); // Source -> Analyser
-      analyser.connect(processor); // Analyser -> Processor
-      // DO NOT connect processor to destination — that would echo mic audio back to speakers!
-      processorRef.current = processor;
-    } catch (error: any) {
-      console.error("Microphone error:", error);
+      source.connect(analyser); 
+      analyser.connect(workletNode); 
+      workletNodeRef.current = workletNode;
+      setIsListening(true);
+      addDebugLog("Microphone is LIVE");
+    } catch (err: any) {
+      console.error("❌ startMicrophone error:", err);
+      setErrorBanner(`Microphone Error: ${err.message}`);
       setMicPermissionError(true);
     }
   };
 
+
+
+
   const stopMicrophone = () => {
     setIsListening(false);
-    if (processorRef.current) {
-      processorRef.current.disconnect();
-      processorRef.current = null;
+    inputAnalyserRef.current = null;
+    if (workletNodeRef.current) {
+      workletNodeRef.current.port.onmessage = null;
+      workletNodeRef.current.disconnect();
+      workletNodeRef.current = null;
     }
     if (audioInputContextRef.current) {
-      audioInputContextRef.current.close();
+      audioInputContextRef.current.close().catch(() => {});
       audioInputContextRef.current = null;
     }
     if (mediaStreamRef.current) {
@@ -649,25 +709,20 @@ export default function App() {
 
   const playPcmAudio = async (base64Data: string) => {
     if (!base64Data) return;
-    console.log(`🔊 Audio chunk received: ${base64Data.length} bytes`);
     try {
       if (!audioContextRef.current) {
-        console.log("Initializing AudioContext for playback...");
         audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
       }
 
       const audioContext = audioContextRef.current;
       if (audioContext.state === 'suspended' || audioContext.state === 'interrupted') {
-        console.log("Resuming AudioContext...");
         await audioContext.resume();
       }
 
       const binaryString = atob(base64Data);
       const len = binaryString.length;
       const bytes = new Uint8Array(len);
-      for (let i = 0; i < len; i++) {
-        bytes[i] = binaryString.charCodeAt(i);
-      }
+      for (let i = 0; i < len; i++) bytes[i] = binaryString.charCodeAt(i);
 
       const audioBuffer = audioContext.createBuffer(1, len / 2, 24000);
       const channelData = audioBuffer.getChannelData(0);
@@ -681,45 +736,41 @@ export default function App() {
       const source = audioContext.createBufferSource();
       source.buffer = audioBuffer;
       
-      // Connect through the output analyser (pre-created in startLiveSession)
-      // If for any reason it doesn't exist, connect directly to destination
-      if (outputAnalyserRef.current) {
-        source.connect(outputAnalyserRef.current);
-      } else {
-        console.warn("⚠️ outputAnalyserRef not ready, connecting directly to destination");
-        source.connect(audioContext.destination);
-      }
+      const outNode = outputAnalyserRef.current || audioContext.destination;
+      source.connect(outNode);
 
       const currentTime = audioContext.currentTime;
-      // Use shorter buffer for lower latency
-      const bufferTime = 0.005;
-
-      if (nextStartTimeRef.current < currentTime) {
-        nextStartTimeRef.current = currentTime + bufferTime;
-      }
-
-      source.start(nextStartTimeRef.current);
-      // Small overlap to prevent pops/clicks (0.001s)
-      nextStartTimeRef.current += audioBuffer.duration - 0.001;
+      const lookAhead = 0.1; 
+      const scheduleTime = Math.max(currentTime + lookAhead, nextStartTimeRef.current);
+      
+      source.start(scheduleTime);
+      nextStartTimeRef.current = scheduleTime + audioBuffer.duration;
 
       audioSourcesRef.current.push(source);
-      return new Promise<void>((resolve) => {
-        let resolved = false;
-        const cleanup = () => {
-          if (resolved) return;
-          resolved = true;
-          audioSourcesRef.current = audioSourcesRef.current.filter(s => s !== source);
-          resolve();
-        };
-        source.onended = cleanup;
-        // Safety timeout: 10 seconds max per snippet
-        setTimeout(cleanup, 10000);
-      });
+      source.onended = () => {
+        audioSourcesRef.current = audioSourcesRef.current.filter(s => s !== source);
+      };
     } catch (e) {
       console.error("❌ Audio playback error:", e);
-      return Promise.resolve();
     }
   };
+
+  useEffect(() => {
+    if (callStatus === 'connected') {
+      const interval = setInterval(() => {
+        if (!isPlayingQueueRef.current && audioQueueRef.current.length > 0) {
+          const chunk = audioQueueRef.current.shift();
+          if (chunk) {
+             isPlayingQueueRef.current = true;
+             playPcmAudio(chunk).finally(() => {
+                isPlayingQueueRef.current = false;
+             });
+          }
+        }
+      }, 10);
+      return () => clearInterval(interval);
+    }
+  }, [callStatus]);
 
 
   useEffect(() => {
@@ -740,18 +791,24 @@ export default function App() {
     setBrain(null);
     setFinalVerdict(null);
     setShowRetryPrompt(false);
+    // PROACTIVE PERMISSION: Trigger getUserMedia as soon as 'Dial' is clicked
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach(t => t.stop()); // Verification only
+      console.log("✅ Mic permission verified during Dialing phase");
+    } catch (e) {
+      console.error("❌ Mic permission denied during Dialing:", e);
+      setErrorBanner("MIC ACCESS REQUIRED: Please click the 'Lock' icon in your browser and allow Microphone access to proceed.");
+      setMicPermissionError(true);
+      audioService.stopRinging();
+      setStep('config');
+      return;
+    }
+
+    // Success: Start audio feedback
     setMicPermissionError(false);
     audioService.playDialTone();
     audioService.startRinging();
-
-    // Trigger mic permission early
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      stream.getTracks().forEach(t => t.stop());
-    } catch (e) {
-      console.error("Mic permission denied:", e);
-      setMicPermissionError(true);
-    }
 
     // Initialize AudioContexts during user gesture SYNCHRONOUSLY
     if (!audioContextRef.current) {
@@ -809,9 +866,9 @@ export default function App() {
 
   const handlePickUp = async () => {
     console.log("handlePickUp called, voice enabled:", isVoiceEnabled);
-    setCallStatus('connected');
-    audioService.stopRinging();
-    audioService.playConnectSound();
+    setCallStatus('calling');
+    audioService.stopRinging(); // Stop ringing INSTANTLY on user gesture
+
 
     // Initialize AudioContexts during user gesture SYNCHRONOUSLY
     if (!audioContextRef.current) {
@@ -829,8 +886,11 @@ export default function App() {
     }
 
     if (isVoiceEnabled) {
-      console.log("📲 Auto-igniting Audio Engine via PickUp gesture...");
-      startLiveSession();
+      console.log("📲 Multi-stage ignition... stopping ring, then starting live session");
+      // Give the OS 100ms to register the audio context resume before hitting the API
+      setTimeout(() => {
+        startLiveSession();
+      }, 100);
     } else {
       console.warn("Studio Voice disabled, text only mode.");
     }
@@ -975,7 +1035,7 @@ export default function App() {
                   <span>API KEY</span>
                 </div>
                 <div className="text-lg font-bold text-blue-400">
-                  {(window as any).__GEMINI_KEY_STATUS__?.found ? 'VALID' : 'MISSING'}
+                  {(window as any).__OPENAI_KEY_STATUS__?.found ? 'VALID' : 'MISSING'}
                 </div>
               </div>
             </div>
@@ -1092,6 +1152,29 @@ export default function App() {
         </div>
       )}
 
+      {insecureContext && (
+        <div className="fixed inset-0 bg-black/95 z-[10000] flex items-center justify-center p-6 backdrop-blur-xl">
+          <div className="max-w-md w-full bg-red-600 rounded-[2rem] p-8 text-center shadow-[0_0_50px_rgba(220,38,38,0.5)] border-4 border-white/20">
+            <div className="w-20 h-20 bg-white/20 rounded-full flex items-center justify-center mx-auto mb-6">
+              <ShieldAlert className="w-10 h-10 text-white animate-bounce" />
+            </div>
+            <h2 className="text-3xl font-black text-white uppercase tracking-tighter mb-4 leading-none">Security Block</h2>
+            <p className="text-white/90 font-medium mb-8 leading-relaxed">
+              Browsers block microphone access on insecure network IPs (<span className="font-mono bg-black/20 px-1 rounded">{window.location.hostname}</span>).
+              <br/><br/>
+              To negotiate, you <strong>MUST</strong> use the safe local address:
+            </p>
+            <Button 
+                onClick={() => window.location.href = `http://localhost:${window.location.port}/`}
+                className="w-full bg-white text-red-600 hover:bg-neutral-100 font-black text-lg py-8 rounded-2xl shadow-xl transition-all active:scale-95"
+            >
+                OPEN ON LOCALHOST
+            </Button>
+            <p className="text-white/50 text-[10px] mt-6 leading-none">Your security is our priority. Insecure connections are not allowed.</p>
+          </div>
+        </div>
+      )}
+
       {micPermissionError && !dismissMicWarning && (
         <div className="bg-red-600 text-white px-6 py-4 text-sm flex items-center justify-between shadow-2xl z-50 border-b-4 border-red-700 animate-in slide-in-from-top duration-500">
           <div className="flex items-center gap-4">
@@ -1170,12 +1253,13 @@ export default function App() {
                         >
                           <Calendar className="w-4 h-4 text-white/40 hover:text-white/80" />
                         </button>
-                        <Input
+                        <input
                           ref={dateInputRef}
                           type="date"
                           value={constraints.preferredDate || ''}
-                          onChange={e => setConstraints({ ...constraints, preferredDate: e.target.value })}
-                          className="bg-black/50 border border-white/5 rounded-2xl p-4 pr-12 focus:border-red-600 outline-none text-white w-full"
+                          onChange={e => setConstraints(prev => ({ ...prev, preferredDate: e.target.value }))}
+                          className="bg-black/50 border border-white/5 rounded-2xl p-4 pr-12 focus:border-red-600 outline-none text-white w-full h-12"
+                          style={{ colorScheme: 'dark' }}
                         />
                       </div>
                     </div>
@@ -1189,12 +1273,13 @@ export default function App() {
                         >
                           <Clock className="w-4 h-4 text-white/40 hover:text-white/80" />
                         </button>
-                        <Input
+                        <input
                           ref={timeInputRef}
                           type="time"
                           value={constraints.preferredTime || ''}
-                          onChange={e => setConstraints({ ...constraints, preferredTime: e.target.value })}
-                          className="bg-black/50 border border-white/5 rounded-2xl p-4 pr-12 focus:border-red-600 outline-none text-white w-full"
+                          onChange={e => setConstraints(prev => ({ ...prev, preferredTime: e.target.value }))}
+                          className="bg-black/50 border border-white/5 rounded-2xl p-4 pr-12 focus:border-red-600 outline-none text-white w-full h-12"
+                          style={{ colorScheme: 'dark' }}
                         />
                       </div>
                     </div>
@@ -1202,7 +1287,7 @@ export default function App() {
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Basis <span className="text-red-500">*</span></Label>
                       <select
                         value={constraints.serviceBasis}
-                        onChange={e => setConstraints({ ...constraints, serviceBasis: e.target.value })}
+                        onChange={e => setConstraints(prev => ({ ...prev, serviceBasis: e.target.value }))}
                         className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white appearance-none"
                       >
                         <option value="Hourly" className="bg-black text-white">Per Hour</option>
@@ -1212,41 +1297,71 @@ export default function App() {
                     </div>
                     <div className="space-y-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Duration ({constraints.serviceBasis}) <span className="text-red-500">*</span></Label>
-                      <Input
+                      <input
                         type="number"
                         value={constraints.durationValue}
-                        onChange={e => setConstraints({ ...constraints, durationValue: e.target.value })}
+                        onChange={e => setConstraints(prev => ({ ...prev, durationValue: e.target.value }))}
                         placeholder="e.g. 5"
-                        className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white"
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12"
                       />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">User Name <span className="text-red-500">*</span></Label>
-                      <Input value={constraints.userName} onChange={e => setConstraints({ ...constraints, userName: e.target.value })} className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        value={constraints.userName} 
+                        onChange={e => setConstraints(prev => ({ ...prev, userName: e.target.value }))} 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Service Required <span className="text-red-500">*</span></Label>
-                      <Input value={constraints.serviceType} onChange={e => setConstraints({ ...constraints, serviceType: e.target.value })} className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        value={constraints.serviceType} 
+                        onChange={e => setConstraints(prev => ({ ...prev, serviceType: e.target.value }))} 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Max Budget (₹) <span className="text-red-500">*</span></Label>
-                      <Input type="number" value={constraints.maxBudget || ''} onChange={e => setConstraints({ ...constraints, maxBudget: parseInt(e.target.value) || 0 })} className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        type="number" 
+                        value={constraints.maxBudget || ''} 
+                        onChange={e => setConstraints(prev => ({ ...prev, maxBudget: parseInt(e.target.value) || 0 }))} 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                     <div className="space-y-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Location <span className="text-red-500">*</span></Label>
-                      <Input value={constraints.location} onChange={e => setConstraints({ ...constraints, location: e.target.value })} className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        value={constraints.location} 
+                        onChange={e => setConstraints(prev => ({ ...prev, location: e.target.value }))} 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                     <div className="space-y-2 sm:col-span-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Full Address <span className="text-red-500">*</span></Label>
-                      <Input value={constraints.address || ''} onChange={e => setConstraints({ ...constraints, address: e.target.value })} className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        value={constraints.address || ''} 
+                        onChange={e => setConstraints(prev => ({ ...prev, address: e.target.value }))} 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                     <div className="space-y-2 sm:col-span-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Problem Details <span className="text-red-500">*</span></Label>
-                      <Input value={constraints.problemDetails || ''} onChange={e => setConstraints({ ...constraints, problemDetails: e.target.value })} className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        value={constraints.problemDetails || ''} 
+                        onChange={e => setConstraints(prev => ({ ...prev, problemDetails: e.target.value }))} 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                     <div className="space-y-2 sm:col-span-2">
                       <Label className="text-[10px] uppercase font-black text-neutral-500">Vendor Phone (For Memory) <span className="text-gray-400 font-normal italic">(Optional)</span></Label>
-                      <Input value={constraints.vendorPhone || ''} onChange={e => setConstraints({ ...constraints, vendorPhone: e.target.value })} placeholder="e.g. 9876543210" className="bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white" />
+                      <input 
+                        value={constraints.vendorPhone || ''} 
+                        onChange={e => setConstraints(prev => ({ ...prev, vendorPhone: e.target.value }))} 
+                        placeholder="e.g. 9876543210" 
+                        className="w-full bg-black/50 border border-white/5 rounded-2xl p-4 focus:border-red-600 outline-none text-white h-12" 
+                      />
                     </div>
                   </div>
                   <div className="space-y-4">
@@ -1255,8 +1370,10 @@ export default function App() {
                       {LANGUAGES.map(lang => (
                         <div key={lang.id} className="flex items-center space-x-2">
                           <Checkbox id={lang.id} checked={constraints.preferredLanguages?.includes(lang.id)} onCheckedChange={(checked) => {
-                            const current = constraints.preferredLanguages || [];
-                            setConstraints({ ...constraints, preferredLanguages: checked ? [...current, lang.id] : current.filter(id => id !== lang.id) });
+                            setConstraints(prev => {
+                              const current = prev.preferredLanguages || [];
+                              return { ...prev, preferredLanguages: checked ? [...current, lang.id] : current.filter(id => id !== lang.id) };
+                            });
                           }} className="border-white/20 data-[state=checked]:bg-red-600 data-[state=checked]:border-red-600" />
                           <label htmlFor={lang.id} className="text-sm font-medium text-white/80">{lang.name}</label>
                         </div>
@@ -1307,7 +1424,7 @@ export default function App() {
                     <div className="text-center space-y-2 z-10 mb-16">
                       <h2 className="text-white text-2xl font-black tracking-tight">Sameer (Agent)</h2>
                       <p className="text-neutral-400 text-sm font-medium">
-                        {callStatus === 'calling' ? `Calling vendor for ${constraints.serviceType}...` :
+                        {callStatus === 'calling' ? (isStudioConnected ? `Connecting to Sameer...` : `Calling vendor for ${constraints.serviceType}...`) :
                           callStatus === 'connected' ? `Connected - ${constraints.serviceType}` :
                             'Call Ended'}
                       </p>

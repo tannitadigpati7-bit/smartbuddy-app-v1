@@ -70,6 +70,10 @@ class AudioService {
 
   stopRinging() {
     this.ringingOscillator = null;
+    // Force context resume to ensure stop happens
+    if (this.context?.state === 'suspended') {
+      this.context.resume();
+    }
   }
 
   playConnectSound() {

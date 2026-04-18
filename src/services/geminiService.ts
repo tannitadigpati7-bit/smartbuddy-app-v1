@@ -180,7 +180,7 @@ export async function chatWithAgent(
     });
 
     const response = await callWithRetry(() => ai.models.generateContent({
-      model: "gemini-2.0-flash-lite",
+      model: "gemini-2.0-flash",
       contents,
       config: {
         systemInstruction: `You are the brain of SameerSays v3.0. 
